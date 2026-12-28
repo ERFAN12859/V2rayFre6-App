@@ -40,18 +40,23 @@ class ServerProfile {
   final String name;
   final String link;
 
-  ServerProfile(this.name, this.link);
+  const ServerProfile(this.name, this.link);
 
   Map<String, dynamic> toJson() => {
-    'name': name,
-    'link': link,
-  };
+        'name': name,
+        'link': link,
+      };
 
   factory ServerProfile.fromJson(Map<String, dynamic> json) {
-    return ServerProfile(
-      json['name'],
-      json['link'],
-    );
+    final name = json['name'];
+    final link = json['link'];
+
+    if (name is! String || link is! String ||
+        name.trim().isEmpty || link.trim().isEmpty) {
+      throw const FormatException('Invalid profile');
+    }
+
+    return ServerProfile(name.trim(), link.trim());
   }
 }
 
@@ -66,10 +71,12 @@ class _HomePageState extends State<HomePage> {
   late final FlutterVless vpn;
 
   List<ServerProfile> profiles = [];
+
   int selectedIndex = 0;
 
   bool initialized = false;
   bool busy = false;
+  bool pingInProgress = false;
 
   VlessConnectionState connectionState =
       VlessConnectionState.disconnected;
@@ -80,133 +87,208 @@ class _HomePageState extends State<HomePage> {
   num uploaded = 0;
 
   int ping = -1;
+
   Timer? pingTimer;
+
+  bool get isConnected =>
+      connectionState == VlessConnectionState.connected;
+
+  bool get isConnecting =>
+      connectionState == VlessConnectionState.connecting;
+
+  bool get isDisconnecting =>
+      connectionState == VlessConnectionState.disconnecting;
+
+  bool get connectionActive => isConnected || isConnecting;
 
   @override
   void initState() {
     super.initState();
 
     vpn = FlutterVless(
-      onStatusChanged: (status) {
-        if (!mounted) return;
-
-        setState(() {
-          connectionState = status.connectionState;
-          downloadSpeed = status.downloadSpeed;
-          uploadSpeed = status.uploadSpeed;
-          downloaded = status.download;
-          uploaded = status.upload;
-        });
-
-        if (status.connectionState ==
-            VlessConnectionState.connected) {
-          _startPingTimer();
-        } else {
-          pingTimer?.cancel();
-        }
-      },
+      onStatusChanged: _onStatusChanged,
     );
 
     _loadProfiles();
   }
 
-  Future<void> _loadProfiles() async {
-    final prefs = await SharedPreferences.getInstance();
-    final saved = prefs.getString('v2ray_profiles');
+  void _onStatusChanged(VlessStatus status) {
+    if (!mounted) return;
 
-    if (saved != null) {
-      try {
-        final data = jsonDecode(saved) as List;
+    setState(() {
+      connectionState = status.connectionState;
+      downloadSpeed = status.downloadSpeed;
+      uploadSpeed = status.uploadSpeed;
+      downloaded = status.download;
+      uploaded = status.upload;
+    });
 
-        if (!mounted) return;
+    if (status.connectionState ==
+        VlessConnectionState.connected) {
+      if (pingTimer == null || !pingTimer!.isActive) {
+        _startPingTimer();
+      }
+    } else {
+      pingTimer?.cancel();
+      pingTimer = null;
+      pingInProgress = false;
 
+      if (status.connectionState ==
+          VlessConnectionState.disconnected) {
         setState(() {
-          profiles = data
-              .map((e) => ServerProfile.fromJson(e))
-              .toList();
+          ping = -1;
+          downloadSpeed = 0;
+          uploadSpeed = 0;
         });
-      } catch (_) {}
+      }
+    }
+  }
+
+  Future<void> _loadProfiles() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString('v2ray_profiles');
+
+      if (saved == null) return;
+
+      final decoded = jsonDecode(saved);
+
+      if (decoded is! List) return;
+
+      final loaded = <ServerProfile>[];
+
+      for (final item in decoded) {
+        try {
+          if (item is Map) {
+            loaded.add(
+              ServerProfile.fromJson(
+                Map<String, dynamic>.from(item),
+              ),
+            );
+          }
+        } catch (_) {
+          continue;
+        }
+      }
+
+      if (!mounted) return;
+
+      setState(() {
+        profiles = loaded;
+        selectedIndex = 0;
+      });
+    } catch (e) {
+      _message('خطا در بارگذاری کانفیگ‌ها');
     }
   }
 
   Future<void> _saveProfiles() async {
-    final prefs = await SharedPreferences.getInstance();
+    try {
+      final prefs = await SharedPreferences.getInstance();
 
-    await prefs.setString(
-      'v2ray_profiles',
-      jsonEncode(profiles.map((e) => e.toJson()).toList()),
-    );
+      await prefs.setString(
+        'v2ray_profiles',
+        jsonEncode(
+          profiles.map((e) => e.toJson()).toList(),
+        ),
+      );
+    } catch (e) {
+      _message('ذخیره کانفیگ‌ها ناموفق بود');
+    }
   }
 
   Future<void> _addProfile() async {
     final controller = TextEditingController();
 
-    final link = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: panel,
-        title: const Text('افزودن کانفیگ'),
-        content: TextField(
-          controller: controller,
-          maxLines: 5,
-          style: const TextStyle(color: Colors.white),
-          decoration: const InputDecoration(
-            hintText: 'لینک VLESS / VMess / Trojan',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('لغو'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.pop(context, controller.text.trim());
-            },
-            child: const Text('افزودن'),
-          ),
-        ],
-      ),
-    );
-
-    controller.dispose();
-
-    if (link == null || link.isEmpty) return;
-
     try {
+      final link = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          backgroundColor: panel,
+          title: const Text('افزودن کانفیگ'),
+          content: TextField(
+            controller: controller,
+            maxLines: 6,
+            style: const TextStyle(color: Colors.white),
+            decoration: const InputDecoration(
+              hintText: 'لینک VLESS / VMess / Trojan / SS',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () =>
+                  Navigator.pop(dialogContext),
+              child: const Text('لغو'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                Navigator.pop(
+                  dialogContext,
+                  controller.text.trim(),
+                );
+              },
+              child: const Text('افزودن'),
+            ),
+          ],
+        ),
+      );
+
+      if (!mounted || link == null || link.isEmpty) {
+        return;
+      }
+
       final parsed = FlutterVless.parse(link);
 
-      final profile = ServerProfile(
-        parsed.remark.isEmpty
-            ? 'Server ${profiles.length + 1}'
-            : parsed.remark,
-        link,
-      );
+      // بررسی تولید کانفیگ قبل از ذخیره
+      parsed.getFullConfiguration();
+
+      final name = parsed.remark.trim().isEmpty
+          ? 'Server ${profiles.length + 1}'
+          : parsed.remark.trim();
+
+      final profile = ServerProfile(name, link);
 
       setState(() {
         profiles.add(profile);
-        selectedIndex = profiles.length - 1;
+
+        // هنگام اتصال، سرور فعال تغییر نکند.
+        if (!connectionActive && !busy) {
+          selectedIndex = profiles.length - 1;
+        }
       });
 
       await _saveProfiles();
 
       _message('کانفیگ با موفقیت اضافه شد');
     } catch (e) {
-      _message('لینک کانفیگ معتبر نیست');
+      _message('کانفیگ نامعتبر است یا قابل خواندن نیست');
+    } finally {
+      controller.dispose();
     }
   }
 
   Future<void> _connect() async {
+    if (busy || connectionActive || isDisconnecting) {
+      return;
+    }
+
     if (profiles.isEmpty) {
       _message('ابتدا یک کانفیگ اضافه کن');
       await _addProfile();
       return;
     }
 
-    if (busy) return;
+    if (selectedIndex < 0 ||
+        selectedIndex >= profiles.length) {
+      _message('سرور انتخاب‌شده معتبر نیست');
+      return;
+    }
 
-    setState(() => busy = true);
+    setState(() {
+      busy = true;
+      ping = -1;
+    });
 
     try {
       if (!initialized) {
@@ -215,7 +297,10 @@ class _HomePageState extends State<HomePage> {
       }
 
       final profile = profiles[selectedIndex];
+
       final parsed = FlutterVless.parse(profile.link);
+
+      final config = parsed.getFullConfiguration();
 
       final allowed = await vpn.requestPermission();
 
@@ -225,8 +310,8 @@ class _HomePageState extends State<HomePage> {
       }
 
       await vpn.startVless(
-        remark: parsed.remark,
-        config: parsed.getFullConfiguration(),
+        remark: profile.name,
+        config: config,
       );
 
       _message('درخواست اتصال ارسال شد');
@@ -240,14 +325,18 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _disconnect() async {
-    if (busy) return;
+    if (busy || isDisconnecting ||
+        connectionState == VlessConnectionState.disconnected) {
+      return;
+    }
 
     setState(() => busy = true);
 
     try {
-      await vpn.stopVless();
-
       pingTimer?.cancel();
+      pingTimer = null;
+
+      await vpn.stopVless();
 
       if (mounted) {
         setState(() {
@@ -256,6 +345,8 @@ class _HomePageState extends State<HomePage> {
           uploadSpeed = 0;
         });
       }
+
+      _message('درخواست قطع اتصال ارسال شد');
     } catch (e) {
       _message('خطا در قطع اتصال: $e');
     } finally {
@@ -266,8 +357,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _toggleConnection() async {
-    if (connectionState == VlessConnectionState.connected ||
-        connectionState == VlessConnectionState.connecting) {
+    if (busy || isDisconnecting) return;
+
+    if (connectionActive) {
       await _disconnect();
     } else {
       await _connect();
@@ -286,10 +378,14 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _measurePing() async {
+    if (!isConnected || pingInProgress) return;
+
+    pingInProgress = true;
+
     try {
       final result = await vpn.getConnectedServerDelay();
 
-      if (!mounted) return;
+      if (!mounted || !isConnected) return;
 
       setState(() {
         ping = result;
@@ -298,14 +394,18 @@ class _HomePageState extends State<HomePage> {
       if (!mounted) return;
 
       setState(() => ping = -1);
+    } finally {
+      pingInProgress = false;
     }
   }
 
   Future<void> _deleteProfile(int index) async {
-    if (connectionState == VlessConnectionState.connected) {
+    if (busy || connectionActive || isDisconnecting) {
       _message('ابتدا اتصال را قطع کن');
       return;
     }
+
+    if (index < 0 || index >= profiles.length) return;
 
     setState(() {
       profiles.removeAt(index);
@@ -314,21 +414,28 @@ class _HomePageState extends State<HomePage> {
         selectedIndex = 0;
       } else if (selectedIndex >= profiles.length) {
         selectedIndex = profiles.length - 1;
+      } else if (index < selectedIndex) {
+        selectedIndex--;
       }
     });
 
     await _saveProfiles();
+
+    _message('کانفیگ حذف شد');
   }
 
   void _message(String message) {
     if (!mounted) return;
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-        backgroundColor: panel,
-      ),
-    );
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: panel,
+          duration: const Duration(seconds: 3),
+        ),
+      );
   }
 
   String _formatSpeed(num bytes) {
@@ -352,10 +459,18 @@ class _HomePageState extends State<HomePage> {
       return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
     }
 
-    return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    if (bytes >= 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+
+    return '${bytes.toStringAsFixed(0)} B';
   }
 
-  Widget statCard(String title, String value, IconData icon) {
+  Widget statCard(
+    String title,
+    String value,
+    IconData icon,
+  ) {
     return Expanded(
       child: Container(
         padding: const EdgeInsets.all(14),
@@ -390,16 +505,19 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     pingTimer?.cancel();
+    pingTimer = null;
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final isConnected =
-        connectionState == VlessConnectionState.connected;
-
-    final isConnecting =
-        connectionState == VlessConnectionState.connecting;
+    final statusText = isConnected
+        ? 'متصل هستید'
+        : isConnecting
+            ? 'در حال اتصال...'
+            : isDisconnecting
+                ? 'در حال قطع اتصال...'
+                : 'اتصال برقرار نیست';
 
     return Scaffold(
       body: SafeArea(
@@ -412,7 +530,11 @@ class _HomePageState extends State<HomePage> {
 
               Row(
                 children: [
-                  const Icon(Icons.shield, color: neon, size: 34),
+                  const Icon(
+                    Icons.shield,
+                    color: neon,
+                    size: 34,
+                  ),
                   const SizedBox(width: 10),
                   const Text(
                     'V2rayFre6',
@@ -422,7 +544,10 @@ class _HomePageState extends State<HomePage> {
                     ),
                   ),
                   const Spacer(),
-                  const Icon(Icons.security, color: neon),
+                  const Icon(
+                    Icons.security,
+                    color: neon,
+                  ),
                 ],
               ),
 
@@ -436,11 +561,7 @@ class _HomePageState extends State<HomePage> {
               const SizedBox(height: 8),
 
               Text(
-                isConnected
-                    ? 'متصل هستید'
-                    : isConnecting
-                        ? 'در حال اتصال...'
-                        : 'اتصال برقرار نیست',
+                statusText,
                 style: TextStyle(
                   fontSize: 22,
                   fontWeight: FontWeight.bold,
@@ -452,14 +573,18 @@ class _HomePageState extends State<HomePage> {
 
               Center(
                 child: GestureDetector(
-                  onTap: busy ? null : _toggleConnection,
-                  child: Container(
+                  onTap: _toggleConnection,
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 250),
                     height: 180,
                     width: 180,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
                       color: panel,
-                      border: Border.all(color: neon, width: 3),
+                      border: Border.all(
+                        color: neon,
+                        width: 3,
+                      ),
                       boxShadow: [
                         BoxShadow(
                           color: neon.withValues(alpha: 0.18),
@@ -472,10 +597,10 @@ class _HomePageState extends State<HomePage> {
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         Icon(
-                          busy
+                          busy || isDisconnecting
                               ? Icons.hourglass_top
                               : isConnected
-                                  ? Icons.pause
+                                  ? Icons.power_settings_new
                                   : Icons.power_settings_new,
                           color: neon,
                           size: 65,
@@ -484,9 +609,13 @@ class _HomePageState extends State<HomePage> {
                         Text(
                           busy
                               ? 'لطفاً صبر کن'
-                              : isConnected
-                                  ? 'قطع اتصال'
-                                  : 'اتصال',
+                              : isDisconnecting
+                                  ? 'در حال قطع'
+                                  : isConnected
+                                      ? 'قطع اتصال'
+                                      : isConnecting
+                                          ? 'در حال اتصال'
+                                          : 'اتصال',
                           style: const TextStyle(
                             color: neon,
                             fontSize: 19,
@@ -592,13 +721,15 @@ class _HomePageState extends State<HomePage> {
                   ),
                   child: ListTile(
                     onTap: () {
-                      if (connectionState ==
-                          VlessConnectionState.connected) {
+                      if (busy || connectionActive ||
+                          isDisconnecting) {
                         _message('ابتدا اتصال را قطع کن');
                         return;
                       }
 
-                      setState(() => selectedIndex = index);
+                      setState(() {
+                        selectedIndex = index;
+                      });
                     },
                     leading: Icon(
                       Icons.dns,
